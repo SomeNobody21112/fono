@@ -1985,20 +1985,27 @@ async fn handle_client(
             let peers = discovery_registry.as_ref().map(snapshot_discovered).unwrap_or_default();
             Response::Discovered(peers)
         }
-        Request::AssistantHoldPress => match orchestrator.as_ref() {
-            Some(o) => match o.on_assistant_hold_press().await {
-                Ok(()) => Response::Ok,
-                Err(e) => Response::Error(format!("assistant start failed: {e:#}")),
-            },
-            None => Response::Error("daemon is in degraded mode (no orchestrator)".into()),
-        },
-        Request::AssistantHoldRelease => match orchestrator.as_ref() {
-            Some(o) => {
-                o.on_assistant_hold_release().await;
+        // Through the FSM, like the F8 key (see Cancel below). Calling the
+        // orchestrator directly started a capture the FSM never saw: the FSM
+        // stayed Idle, so the silence auto-stop's commit (an AssistantPressed)
+        // read as a fresh start ("duplicate start") and the turn never ended,
+        // and `fono use show` never reported AssistantRecording.
+        Request::AssistantHoldPress => {
+            if orchestrator.is_none() {
+                Response::Error("daemon is in degraded mode (no orchestrator)".into())
+            } else {
+                send_translated(HotkeyAction::AssistantPressed);
                 Response::Ok
             }
-            None => Response::Error("daemon is in degraded mode (no orchestrator)".into()),
-        },
+        }
+        Request::AssistantHoldRelease => {
+            if orchestrator.is_none() {
+                Response::Error("daemon is in degraded mode (no orchestrator)".into())
+            } else {
+                send_translated(HotkeyAction::AssistantReleased);
+                Response::Ok
+            }
+        }
         Request::AssistantStop => match orchestrator.as_ref() {
             Some(o) => {
                 o.on_assistant_stop().await;
