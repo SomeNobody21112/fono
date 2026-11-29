@@ -70,11 +70,56 @@ pub struct AudioPlayback {
 /// may just start slightly late.)
 const LEAD_IN_MS: u32 = 150;
 
-/// Prepend [`LEAD_IN_MS`] of digital silence (zero samples at `sample_rate`) to
+/// Lead-in used instead of [`LEAD_IN_MS`] when the default output is a
+/// Bluetooth sink PipeWire has suspended: re-opening the A2DP link and waking
+/// the headset swallowed ~1 s of speech. Keeping the sink from suspending
+/// avoided the clip but left some headsets (Rockerz 480) permanently silent
+/// after a pause, so we pad cold wakes instead.
+const COLD_BT_LEAD_IN_MS: u32 = 1000;
+
+/// Lead-in for the next utterance: [`COLD_BT_LEAD_IN_MS`] if the default sink
+/// is a suspended Bluetooth sink, else [`LEAD_IN_MS`] (also on any probe error).
+fn lead_in_ms() -> u32 {
+    #[cfg(target_os = "linux")]
+    if default_sink_is_cold_bluetooth() {
+        return COLD_BT_LEAD_IN_MS;
+    }
+    LEAD_IN_MS
+}
+
+#[cfg(target_os = "linux")]
+fn default_sink_is_cold_bluetooth() -> bool {
+    let run = |args: &[&str]| {
+        std::process::Command::new("pactl")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let Some(default) = run(&["get-default-sink"]) else {
+        return false;
+    };
+    let default = default.trim();
+    default.starts_with("bluez_output.")
+        && run(&["list", "short", "sinks"]).is_some_and(|s| sink_is_suspended(&s, default))
+}
+
+/// Whether `name` is SUSPENDED in `pactl list short sinks` output
+/// (tab-separated: index, name, driver, spec, state).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sink_is_suspended(short_sinks: &str, name: &str) -> bool {
+    short_sinks.lines().any(|line| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        fields.get(1) == Some(&name) && fields.last() == Some(&"SUSPENDED")
+    })
+}
+
+/// Prepend `lead_ms` of digital silence (zero samples at `sample_rate`) to
 /// `pcm`. Caller guarantees `pcm` is non-empty; the silent head count is
-/// `round(sample_rate * LEAD_IN_MS / 1000)`.
-fn with_lead_in(pcm: Vec<f32>, sample_rate: u32) -> Vec<f32> {
-    let lead = (u64::from(sample_rate) * u64::from(LEAD_IN_MS) / 1000) as usize;
+/// `round(sample_rate * lead_ms / 1000)`.
+fn with_lead_in(pcm: Vec<f32>, sample_rate: u32, lead_ms: u32) -> Vec<f32> {
+    let lead = (u64::from(sample_rate) * u64::from(lead_ms) / 1000) as usize;
     if lead == 0 {
         return pcm;
     }
@@ -140,7 +185,7 @@ impl AudioPlayback {
         if pcm.is_empty() {
             return Ok(());
         }
-        let pcm = with_lead_in(pcm, sample_rate);
+        let pcm = with_lead_in(pcm, sample_rate, lead_in_ms());
         self.pending.fetch_add(1, Ordering::SeqCst);
         self.tx
             .send(Cmd::Play { pcm, sample_rate })
@@ -398,7 +443,7 @@ impl PaplayStream {
     fn push(&mut self, pcm: &[f32]) -> std::io::Result<()> {
         use std::io::Write;
         if !self.lead_in_written {
-            let lead = (u64::from(self.rate) * u64::from(LEAD_IN_MS) / 1000) as usize;
+            let lead = (u64::from(self.rate) * u64::from(lead_in_ms()) / 1000) as usize;
             if lead > 0 {
                 self.stdin.write_all(&vec![0u8; lead * 2])?;
             }
@@ -845,20 +890,33 @@ mod tests {
     fn lead_in_prepends_expected_silence() {
         // 150 ms at 22.05 kHz = round(22050 * 150 / 1000) = 3307 samples.
         let pcm = vec![1.0_f32, -1.0, 0.5];
-        let out = with_lead_in(pcm.clone(), 22_050);
+        let out = with_lead_in(pcm.clone(), 22_050, LEAD_IN_MS);
         let lead = 22_050 * 150 / 1000;
         assert_eq!(out.len(), lead + pcm.len());
         assert!(out[..lead].iter().all(|&s| s == 0.0), "head must be silence");
         assert_eq!(&out[lead..], &pcm[..], "original samples follow unchanged");
 
         // 150 ms at 16 kHz = 2400 samples.
-        let out16 = with_lead_in(vec![0.25_f32; 10], 16_000);
+        let out16 = with_lead_in(vec![0.25_f32; 10], 16_000, LEAD_IN_MS);
         assert_eq!(out16.len(), 16_000 * 150 / 1000 + 10);
+
+        // Cold Bluetooth: 1000 ms at 16 kHz = 16000 samples.
+        let cold = with_lead_in(vec![0.25_f32; 10], 16_000, COLD_BT_LEAD_IN_MS);
+        assert_eq!(cold.len(), 16_000 + 10);
     }
 
     #[test]
     fn lead_in_zero_rate_is_noop() {
         let pcm = vec![1.0_f32, 2.0, 3.0];
-        assert_eq!(with_lead_in(pcm.clone(), 0), pcm);
+        assert_eq!(with_lead_in(pcm.clone(), 0, LEAD_IN_MS), pcm);
+    }
+
+    #[test]
+    fn sink_is_suspended_parses_pactl_short_list() {
+        let list = "37\talfred_aec_sink\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n\
+                    2822\tbluez_output.AA_4B.1\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n";
+        assert!(sink_is_suspended(list, "bluez_output.AA_4B.1"));
+        assert!(!sink_is_suspended(list, "alfred_aec_sink"));
+        assert!(!sink_is_suspended(list, "missing"));
     }
 }
