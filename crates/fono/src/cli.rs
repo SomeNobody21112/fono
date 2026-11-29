@@ -1990,12 +1990,13 @@ async fn transcribe_cmd(
 /// Minimal 16-bit-PCM mono WAV reader (no `hound` dep). Supports stereo
 /// by averaging channels. Returns `(f32 samples in [-1.0, 1.0], rate)`.
 fn read_wav_mono_f32(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+    let bytes = std::fs::read(path)?;
+    parse_wav_mono_f32(&bytes).with_context(|| path.display().to_string())
+}
+
+fn parse_wav_mono_f32(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        anyhow::bail!("not a RIFF/WAVE file: {}", path.display());
+        anyhow::bail!("not a RIFF/WAVE file");
     }
     let mut i = 12;
     let mut fmt_chans: u16 = 1;
@@ -2009,6 +2010,9 @@ fn read_wav_mono_f32(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
             u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
         let body = i + 8;
         if id == b"fmt " {
+            if sz < 16 || body + 16 > bytes.len() {
+                anyhow::bail!("truncated `fmt ` chunk");
+            }
             fmt_chans = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
             fmt_rate = u32::from_le_bytes([
                 bytes[body + 4],
@@ -2019,16 +2023,22 @@ fn read_wav_mono_f32(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
             fmt_bps = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
         } else if id == b"data" {
             data_off = body;
-            data_len = sz;
+            // Streamed WAVs (ffmpeg, arecord, sox to a pipe) can't seek back to
+            // fill in the size and leave 0xFFFFFFFF, meaning "to end of file".
+            data_len = sz.min(bytes.len() - body);
             break;
         }
-        i = body + sz;
+        // RIFF pads odd-sized chunks to an even boundary.
+        i = body.saturating_add(sz).saturating_add(sz & 1);
     }
     if data_off == 0 {
-        anyhow::bail!("no `data` chunk in {}", path.display());
+        anyhow::bail!("no `data` chunk");
     }
     if fmt_bps != 16 {
         anyhow::bail!("only 16-bit PCM supported (got {fmt_bps}-bit)");
+    }
+    if fmt_chans == 0 {
+        anyhow::bail!("`fmt ` chunk says 0 channels");
     }
     let body = &bytes[data_off..data_off + data_len];
     let frames = body.len() / 2 / fmt_chans as usize;
@@ -3488,6 +3498,40 @@ fn test_overlay_cmd() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wav(chans: u16, data_size: u32, pcm: &[i16]) -> Vec<u8> {
+        let mut b = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes()); // PCM
+        b.extend(chans.to_le_bytes());
+        b.extend(16_000u32.to_le_bytes());
+        b.extend((16_000u32 * 2 * u32::from(chans)).to_le_bytes());
+        b.extend((2 * chans).to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend(data_size.to_le_bytes());
+        for x in pcm {
+            b.extend(x.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn wav_reader_handles_streamed_and_malformed_files() {
+        let pcm = [0i16, 16_384, -16_384, 32_767];
+        let (s, rate) = parse_wav_mono_f32(&wav(1, 8, &pcm)).unwrap();
+        assert_eq!((s.len(), rate), (4, 16_000));
+        // ffmpeg writing to a pipe leaves the data size as 0xFFFFFFFF ("to EOF").
+        let (s, _) = parse_wav_mono_f32(&wav(1, u32::MAX, &pcm)).unwrap();
+        assert_eq!(s.len(), 4);
+        // Stereo averages to mono.
+        assert_eq!(parse_wav_mono_f32(&wav(2, 8, &pcm)).unwrap().0.len(), 2);
+        assert!(parse_wav_mono_f32(&wav(0, 8, &pcm)).is_err(), "0 channels must not divide by zero");
+        let mut short = wav(1, 8, &pcm);
+        short[16..20].copy_from_slice(&4u32.to_le_bytes()); // fmt chunk claims 4 bytes
+        assert!(parse_wav_mono_f32(&short).is_err());
+        assert!(parse_wav_mono_f32(b"not a wav at all, definitely not 44 bytes long....").is_err());
+    }
 
     #[test]
     fn home_assistant_languages_put_the_voice_assistant_first_and_english_last() {
